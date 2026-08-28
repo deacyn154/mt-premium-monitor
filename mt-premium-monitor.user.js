@@ -1,7 +1,7 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name         美团闪购配送费溢价监控
 // @namespace    mt-shangoue-premium-monitor
-// @version      1.2.6
+// @version      1.2.7
 // @description  全量订单流水 + 溢价提取 + 3小时缓存 + 钉钉推送 + 自动刷新（多实例共享存储架构）
 // @author       you
 // @match        https://shangoue.meituan.com/*
@@ -19,7 +19,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.6';
+    var VERSION = '1.2.7';
     var K_CFG = 'mtpm_cfg';
     var K_FLOW = 'mtpm_flow';
     var K_PEND = 'mtpm_pending';
