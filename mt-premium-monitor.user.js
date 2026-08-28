@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团闪购配送费溢价监控
 // @namespace    mt-shangoue-premium-monitor
-// @version      1.2.9
+// @version      1.2.10
 // @description  全量订单流水 + 溢价提取 + 3小时缓存 + 钉钉推送 + 自动刷新（多实例共享存储架构）
 // @author       you
 // @match        https://shangoue.meituan.com/*
@@ -19,7 +19,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.9';
+    var VERSION = '1.2.10';
     var K_CFG = 'mtpm_cfg';
     var K_FLOW = 'mtpm_flow';
     var K_PEND = 'mtpm_pending';
@@ -36,6 +36,11 @@
         '1.2.9': [
             '新增版本更新日志推送：脚本更新后自动推送一条更新说明到钉钉',
             '仅在版本号变化且已配置钉钉 Webhook 时触发，刷新页面不重复发'
+        ],
+        '1.2.10': [
+            '修复「测试钉钉」按钮无效：参数错位导致消息正文为空被钉钉拒收',
+            '所有钉钉消息自动兜底带「溢价」关键词，避免被机器人自定义关键词拦截',
+            '钉钉发送结果改为可见：成功/失败均弹窗提示，失败显示具体 errcode 原因'
         ]
     };
     var FLOW_TTL = 3 * 60 * 60 * 1000;
@@ -118,16 +123,64 @@
 
     // ==================== 通知 ====================
 
-    function sendDing(title, markdownText) {
+    // 钉钉机器人「自定义关键词」安全设置要求：消息内容必须包含至少一个关键词，
+    // 否则钉钉返回 310000 静默拒收。这里统一兜底，保证每条消息都带「溢价」二字。
+    var DING_KEYWORD = '溢价';
+
+    function sendDing(title, markdownText, cb) {
+        // 兼容单参数调用（旧写法只传 markdown 文本），避免 text 为 undefined 导致钉钉拒收
+        if (markdownText === undefined || markdownText === null) {
+            markdownText = title;
+            title = '溢价监控通知';
+        }
+        title = String(title || '');
+        markdownText = String(markdownText || '');
+        // 关键词兜底：title 或正文任一不含关键词就补上，防止被钉钉安全设置拦掉
+        if (title.indexOf(DING_KEYWORD) === -1) title = DING_KEYWORD + ' | ' + title;
+        if (markdownText.indexOf(DING_KEYWORD) === -1) markdownText += '\n\n> 溢价监控';
+
         var url = String(cfg.webhook || '').trim();
-        if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=/.test(url)) return;
+        if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=/.test(url)) {
+            console.error('[MT溢价] Webhook 未配置或格式不正确，未发送');
+            if (cb) cb(false, 'Webhook 未配置或格式不正确');
+            return;
+        }
         GM_xmlhttpRequest({
             method: 'POST', url: url,
             headers: { 'Content-Type': 'application/json;charset=utf-8' },
             timeout: 10000,
             data: JSON.stringify({ msgtype: 'markdown', markdown: { title: title, text: markdownText } }),
-            onerror: function () { console.error('[MT溢价] 钉钉请求失败'); },
-            ontimeout: function () { console.error('[MT溢价] 钉钉请求超时'); }
+            onload: function (res) {
+                // 钉钉即使拒收也返回 HTTP 200，必须解析 body 里的 errcode 才知道成败
+                var code = -1, msg = '';
+                try {
+                    var r = JSON.parse(res.responseText || '{}');
+                    code = r.errcode; msg = r.errmsg || '';
+                } catch (e) { msg = '响应解析失败: ' + (res.responseText || '').slice(0, 200); }
+                if (code === 0) {
+                    console.log('[MT溢价] 钉钉发送成功');
+                    if (cb) cb(true, 'ok');
+                } else {
+                    var tip = msg;
+                    if (code === 310000 && /keywords/i.test(msg)) {
+                        tip = '被钉钉「自定义关键词」拦截：消息不含机器人设置的关键词';
+                    } else if (code === 300001) {
+                        tip = 'Webhook token 无效';
+                    } else if (code === 130101 || /limit/i.test(msg)) {
+                        tip = '触发钉钉频率限制（每分钟最多20条）';
+                    }
+                    console.error('[MT溢价] 钉钉发送失败 errcode=' + code + ' ' + msg);
+                    if (cb) cb(false, 'errcode=' + code + '\n' + tip);
+                }
+            },
+            onerror: function () {
+                console.error('[MT溢价] 钉钉请求失败');
+                if (cb) cb(false, '网络请求失败（检查是否被拦截 / @connect 权限）');
+            },
+            ontimeout: function () {
+                console.error('[MT溢价] 钉钉请求超时');
+                if (cb) cb(false, '请求超时（10秒）');
+            }
         });
     }
 
@@ -589,10 +642,23 @@
             alert('已保存（刷新间隔重载后生效）');
         });
         panel.querySelector('#mtpm-test').addEventListener('click', function () {
+            var btn = this;
             cfg.webhook = panel.querySelector('#mtpm-webhook').value.trim();
             saveCfg();
-            if (!/^https:\/\/oapi\.dingtalk\.com/.test(cfg.webhook)) { alert('请先填写 Webhook'); return; }
-            sendDing('### 测试消息\n\n来自【美团溢价监控】v' + VERSION + '\n\n> ' + nowStr());
+            if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=/.test(cfg.webhook)) {
+                alert('Webhook 格式不正确\n应形如: https://oapi.dingtalk.com/robot/send?access_token=xxx');
+                return;
+            }
+            var old = btn.textContent;
+            btn.textContent = '发送中...';
+            // 标题与正文均含「溢价」关键词，避免被钉钉自定义关键词安全设置拦截
+            sendDing('溢价监控测试 v' + VERSION,
+                '### 溢价监控测试消息\n\n- 来源: 美团溢价监控 v' + VERSION + '\n- 时间: ' + todayStr() + ' ' + nowStr() + '\n\n> 收到本条说明钉钉推送链路正常',
+                function (ok, msg) {
+                    btn.textContent = old;
+                    if (ok) alert('✅ 钉钉发送成功，请查看群消息');
+                    else alert('❌ 钉钉发送失败\n\n' + msg);
+                });
         });
         panel.querySelector('#mtpm-clear').addEventListener('click', function () {
             if (!confirm('清空全部缓存？')) return;
