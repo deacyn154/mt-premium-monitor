@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团闪购配送费溢价监控
 // @namespace    mt-shangoue-premium-monitor
-// @version      1.2.8
+// @version      1.2.9
 // @description  全量订单流水 + 溢价提取 + 3小时缓存 + 钉钉推送 + 自动刷新（多实例共享存储架构）
 // @author       you
 // @match        https://shangoue.meituan.com/*
@@ -19,14 +19,25 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.8';
+    var VERSION = '1.2.9';
     var K_CFG = 'mtpm_cfg';
     var K_FLOW = 'mtpm_flow';
     var K_PEND = 'mtpm_pending';
     var K_STATE = 'mtpm_state';     // 门店溢价状态
     var K_SEEN = 'mtpm_seen';       // 已推送去重
     var K_STATS = 'mtpm_stats';     // 今日统计
+    var K_VER_NOTIFIED = 'mtpm_ver_notified';  // 已推送过更新日志的版本号
     var DEFAULT_KEYWORDS = ['高峰', '溢价', '动态', '恶劣天气', '春节'];
+    var CHANGELOG = {
+        '1.2.8': [
+            '钉钉通知标题改为「某某店溢价X元」格式',
+            '「开始溢价」文案改为「溢价」'
+        ],
+        '1.2.9': [
+            '新增版本更新日志推送：脚本更新后自动推送一条更新说明到钉钉',
+            '仅在版本号变化且已配置钉钉 Webhook 时触发，刷新页面不重复发'
+        ]
+    };
     var FLOW_TTL = 3 * 60 * 60 * 1000;
     var FLOW_MAX = 300;
 
@@ -118,6 +129,31 @@
             onerror: function () { console.error('[MT溢价] 钉钉请求失败'); },
             ontimeout: function () { console.error('[MT溢价] 钉钉请求超时'); }
         });
+    }
+
+    // 版本更新日志推送：仅在版本号变化 + 已配置钉钉时触发一次
+    function notifyUpdate() {
+        var last = '';
+        try { last = GM_getValue(K_VER_NOTIFIED, ''); } catch (e) {}
+        if (last === VERSION) return;
+        var url = String(cfg.webhook || '').trim();
+        if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=/.test(url)) {
+            // 钉钉 Webhook 尚未配置：暂不推送，保持 pending，配好后会自动补发
+            return;
+        }
+        var log = CHANGELOG[VERSION] || [];
+        var lines = ['### 📦 溢价监控已更新至 v' + VERSION + '\n',
+            '- 更新时间: ' + todayStr() + ' ' + nowStr()];
+        if (log.length) {
+            lines.push('- 本次更新:');
+            log.forEach(function (s) { lines.push('  - ' + s); });
+        } else {
+            lines.push('- 例行更新');
+        }
+        lines.push('');
+        lines.push('> 本通知仅在版本更新后推送一次');
+        sendDing('溢价监控更新 v' + VERSION, lines.join('\n'));
+        try { GM_setValue(K_VER_NOTIFIED, VERSION); } catch (e) {}
     }
 
     // ==================== 告警核心（共享状态版）====================
@@ -676,6 +712,7 @@
 
     function start() {
         console.log(TAG + ' 已启动 v' + VERSION + (isTop() ? ' [顶层]' : ' [iframe]'));
+        if (isTop()) notifyUpdate();
         scanFrames();
         setInterval(scanFrames, 1500);
 
