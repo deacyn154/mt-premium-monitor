@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团闪购配送费溢价监控
 // @namespace    mt-shangoue-premium-monitor
-// @version      1.2.7
+// @version      1.2.8
 // @description  全量订单流水 + 溢价提取 + 3小时缓存 + 钉钉推送 + 自动刷新（多实例共享存储架构）
 // @author       you
 // @match        https://shangoue.meituan.com/*
@@ -19,7 +19,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.7';
+    var VERSION = '1.2.8';
     var K_CFG = 'mtpm_cfg';
     var K_FLOW = 'mtpm_flow';
     var K_PEND = 'mtpm_pending';
@@ -107,14 +107,14 @@
 
     // ==================== 通知 ====================
 
-    function sendDing(markdownText) {
+    function sendDing(title, markdownText) {
         var url = String(cfg.webhook || '').trim();
         if (!/^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=/.test(url)) return;
         GM_xmlhttpRequest({
             method: 'POST', url: url,
             headers: { 'Content-Type': 'application/json;charset=utf-8' },
             timeout: 10000,
-            data: JSON.stringify({ msgtype: 'markdown', markdown: { title: '美团配送费溢价', text: markdownText } }),
+            data: JSON.stringify({ msgtype: 'markdown', markdown: { title: title, text: markdownText } }),
             onerror: function () { console.error('[MT溢价] 钉钉请求失败'); },
             ontimeout: function () { console.error('[MT溢价] 钉钉请求超时'); }
         });
@@ -150,8 +150,8 @@
 
         if (isOver) {
             if (!st.active) {
-                // 上一单未在溢价 → 本单开始溢价
-                dir = '开始溢价';
+                // 上一单未在溢价 → 本单开始溢价（通知标题/正文统一显示为「溢价」）
+                dir = '溢价';
             } else if (premium > st.lastPremium) {
                 dir = '溢价提升';
             } else if (premium < st.lastPremium) {
@@ -187,11 +187,14 @@
         if (notify) {
             bumpStats('alerted');
             if (dir === '溢价停止') {
-                sendDing('### ' + shortName + '溢价停止\n\n'
+                var stopTitle = shortName + '溢价停止';
+                sendDing(stopTitle, '### ' + stopTitle + '\n\n'
                     + '- 门店: ' + poiName + '\n'
                     + '- 连续两单无溢价');
             } else {
-                var head = '### ' + shortName + dir + (dir === '溢价降低' && !isOver ? '至¥' + cfg.threshold + '内' : premium + '元') + '\n\n'
+                var amountText = (dir === '溢价降低' && !isOver ? '至¥' + cfg.threshold + '内' : premium + '元');
+                var title = shortName + dir + amountText;
+                var head = '### ' + title + '\n\n'
                     + '- 门店: ' + poiName + '\n'
                     + '- 序号: ' + seq + '\n';
                 if (dir === '溢价降低' && !isOver) {
@@ -199,7 +202,7 @@
                 } else {
                     head += '- 当前溢价: ¥' + premium;
                 }
-                sendDing(head);
+                sendDing(title, head);
             }
             // 标记流水推送状态
             updateFlow(function (list) {
