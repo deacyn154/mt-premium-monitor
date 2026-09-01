@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团闪购配送费溢价监控
 // @namespace    mt-shangoue-premium-monitor
-// @version      1.2.10
+// @version      1.2.12
 // @description  全量订单流水 + 溢价提取 + 3小时缓存 + 钉钉推送 + 自动刷新（多实例共享存储架构）
 // @author       you
 // @match        https://shangoue.meituan.com/*
@@ -19,7 +19,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.10';
+    var VERSION = '1.2.12';
     var K_CFG = 'mtpm_cfg';
     var K_FLOW = 'mtpm_flow';
     var K_PEND = 'mtpm_pending';
@@ -41,6 +41,15 @@
             '修复「测试钉钉」按钮无效：参数错位导致消息正文为空被钉钉拒收',
             '所有钉钉消息自动兜底带「溢价」关键词，避免被机器人自定义关键词拦截',
             '钉钉发送结果改为可见：成功/失败均弹窗提示，失败显示具体 errcode 原因'
+        ],
+        '1.2.12': [
+            '按「同店相邻订单」规则表（5条）重写告警判定：覆盖开始/持续/提升/降低/<阈值/停止全场景',
+            '修复溢价「降低」「停止」从不提醒：门店状态对象未挂回存储，st.active 恒为 false',
+            '持续溢价按规则表立即推送（之前误以为可省去，实际是规则要求）',
+            'premium=0 也推「观察期」通知，备注为「无溢价」（与「低于阈值」区分）',
+            '「溢价降低至¥1内」标题用动态阈值显示实际配置值',
+            '停止通知补充备注：最后溢价金额与发生时间',
+            '溢价状态改用门店ID作key，店名格式差异或改名不影响状态延续'
         ]
     };
     var FLOW_TTL = 3 * 60 * 60 * 1000;
@@ -211,14 +220,21 @@
 
     // ==================== 告警核心（共享状态版）====================
 
-    function evaluateAlert(oid, poiName, seq, premium, entry) {
+    function evaluateAlert(oid, poiName, seq, premium, entry, poiId) {
         // 每次评估前重读配置，保证设置修改后立即生效（多实例共享）
         cfg = Object.assign({}, cfgDefaults, readJson(K_CFG, {}));
         bumpStats('scanned');
         var shortName = shortPoi(poiName);
-        var state = readJson(K_STATE, {});   // poiName -> {active, lastPremium, lowStreak}
-        var st = state[poiName];
-        if (!st) { st = { active: false, lastPremium: null, lowStreak: 0 }; }
+        var state = readJson(K_STATE, {});   // key -> {active, lastPremium, lastPremiumTime, lowStreak}
+        // 用门店ID做状态key：店名可能存在半角/全角括号差异或改名，用ID才能保证同一门店状态跨周期延续
+        var stateKey = String(poiId || poiName);
+        var st = state[stateKey];
+        if (!st) {
+            st = { active: false, lastPremium: null, lastPremiumTime: '', lowStreak: 0 };
+            // ★ 必须挂回 state：否则下面所有 st.xxx 修改只作用于局部变量，
+            //   永远写不进存储 → active 恒为 false → 溢价「降低」「停止」条件永不成立
+            state[stateKey] = st;
+        }
         var seen = readJson(K_SEEN, {});     // oid -> ts（防同一订单重复评估）
 
         if (seen[oid]) {   // 已评估过的订单不再处理（防重复推送）
@@ -236,22 +252,26 @@
         var isOver = premium >= cfg.threshold;
         var dir = '';
         var notify = false;
+        var endPremium = null;      // 停止时的最后溢价金额（用于停止通知备注）
+        var endPremiumTime = '';    // 停止时的最后溢价时间
 
         if (isOver) {
+            // 规则表第1-4行：本单 ≥ 阈值，4 种情况都立即推
             if (!st.active) {
-                // 上一单未在溢价 → 本单开始溢价（通知标题/正文统一显示为「溢价」）
-                dir = '溢价';
-            } else if (premium > st.lastPremium) {
-                dir = '溢价提升';
-            } else if (premium < st.lastPremium) {
-                dir = '溢价降低';
+                dir = '溢价';           // 上一单无溢价 → 开始溢价
+            } else if (st.lastPremium != null && premium > st.lastPremium) {
+                dir = '溢价提升';       // 上一单溢价，本单金额更高
+            } else if (st.lastPremium != null && premium < st.lastPremium) {
+                dir = '溢价降低';       // 上一单溢价，本单金额更低（仍≥阈值）
             } else {
-                dir = '持续溢价';
+                dir = '持续溢价';       // 上一单溢价，本单金额相同
             }
             st.active = true;
             st.lastPremium = premium;
+            st.lastPremiumTime = (entry && entry.time) || nowStr();
             st.lowStreak = 0;
-            notify = true;
+            st.observing = false;
+            notify = true;              // 4 种情况都立即推
         } else {
             st.lowStreak = (st.lowStreak || 0) + 1;
             if (st.active && st.lowStreak === 1) {
@@ -261,8 +281,11 @@
                 st.observing = true;
             } else if (st.active && st.lowStreak >= 2) {
                 // 连续两单无溢价 → 溢价停止
+                endPremium = st.lastPremium;
+                endPremiumTime = st.lastPremiumTime || '';
                 st.active = false;
                 st.lastPremium = null;
+                st.lastPremiumTime = '';
                 st.lowStreak = 0;
                 st.observing = false;
                 dir = '溢价停止';
@@ -273,13 +296,31 @@
             }
         }
 
+        // 【调试日志】测试期在 F12 控制台可看到每单的完整判定过程，便于核对规则表
+        try {
+            console.log(TAG + ' [判定] ' + shortName
+                + ' | 溢价=¥' + premium + ' 阈值=¥' + cfg.threshold
+                + ' | 方向=' + (dir || '无')
+                + ' | 推送=' + (notify ? '是' : '否')
+                + ' | active=' + st.active
+                + ' last=' + st.lastPremium
+                + ' lowStreak=' + st.lowStreak
+                + (endPremium != null ? ' 最后溢价=¥' + endPremium : ''));
+        } catch (e) {}
+
         if (notify) {
             bumpStats('alerted');
             if (dir === '溢价停止') {
                 var stopTitle = shortName + '溢价停止';
-                sendDing(stopTitle, '### ' + stopTitle + '\n\n'
+                var stopBody = '### ' + stopTitle + '\n\n'
                     + '- 门店: ' + poiName + '\n'
-                    + '- 连续两单无溢价');
+                    + '- 序号: ' + seq + '\n'
+                    + '- 连续两单无溢价';
+                if (endPremium != null) {
+                    stopBody += '\n- 最后溢价: ¥' + endPremium
+                        + (endPremiumTime ? '（' + endPremiumTime + '）' : '');
+                }
+                sendDing(stopTitle, stopBody);
             } else {
                 var amountText = (dir === '溢价降低' && !isOver ? '至¥' + cfg.threshold + '内' : premium + '元');
                 var title = shortName + dir + amountText;
@@ -287,7 +328,12 @@
                     + '- 门店: ' + poiName + '\n'
                     + '- 序号: ' + seq + '\n';
                 if (dir === '溢价降低' && !isOver) {
-                    head += '- 当前溢价: ¥' + premium + '（低于阈值，观察期）';
+                    // 上一单溢价，本单 < 阈值：第一单降级提示，备注观察期
+                    if (premium === 0) {
+                        head += '- 当前溢价: ¥0（无溢价，观察期）';
+                    } else {
+                        head += '- 当前溢价: ¥' + premium + '（低于阈值 ¥' + cfg.threshold + '，观察期）';
+                    }
                 } else {
                     head += '- 当前溢价: ¥' + premium;
                 }
@@ -327,6 +373,7 @@
         var oid = basic.wmOrderViewId || common.wmOrderViewIdStr || '';
         if (!oid) return;
         var poiName = basic.wmPoiName || ('门店' + basic.wmPoiId);
+        var poiId = basic.wmPoiId || poiName;   // 门店ID：作为溢价状态的稳定key
         var seq = basic.dayseq != null ? '#' + basic.dayseq
             : (common.wm_poi_order_dayseq != null ? '#' + common.wm_poi_order_dayseq : '--');
         var statusDesc = basic.orderStatusDesc || '';
@@ -381,7 +428,7 @@
         }
 
         updateFlow(function (list) { list.unshift(entry); });
-        evaluateAlert(oid, poiName, seq, premium, entry);
+        evaluateAlert(oid, poiName, seq, premium, entry, poiId);
 
         // 评估结束后从存储重读本订单最终推送标记（evaluateAlert 内部会写 pushed/skip）
         var finalPush = null;
